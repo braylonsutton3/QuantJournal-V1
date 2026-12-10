@@ -160,6 +160,7 @@ def parse(lines):
 
 def sync():
     if not lock.acquire(False):
+        app.logger.info('Notion sync already running')
         return
     state['running'] = True
     try:
@@ -172,7 +173,9 @@ def sync():
             try:
                 fcntl.flock(sync_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                app.logger.info('Notion sync already running in another worker')
                 return
+            app.logger.info('Notion sync started')
             sync_journals(Notion(), source, dest)
     except Exception as exc:
         app.logger.warning('Notion sync failed: %s', exc)
@@ -337,7 +340,8 @@ def loop():
     except ValueError:
         app.logger.warning('Invalid SYNC_SECONDS. Using 300 seconds.')
         interval = 300
+    app.logger.info('Notion background polling enabled: %s seconds between runs', interval)
     while True:
         sync()
         time.sleep(interval)
-if os.environ.get('ENABLE_SYNC','1')=='1' and all(os.environ.get(k) for k in ('NOTION_API_KEY','TRADING_JOURNAL_ID','STATISTICS_JOURNAL_ID')): threading.Thread(target=loop,daemon=True).start()
+if os.environ.get('ENABLE_SYNC','1')=='1' and all(os.environ.get(k) for k in ('NOTION_API_KEY','TRADING_JOURNAL_ID','STATISTICS_JOURNAL_ID')): threading.Thread(target=loop, name='notion-poller', daemon=True).start()
