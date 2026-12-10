@@ -41,6 +41,9 @@ class RegressionTests(unittest.TestCase):
                 self.fields = {}
                 self.interrupt = True
 
+            def write_summary(self, parent, summary_pages, body):
+                self.summary = body
+
             def pages(self, parent):
                 if parent == 'source':
                     return [(self.source, 'MES trade')]
@@ -85,6 +88,8 @@ class RegressionTests(unittest.TestCase):
             self.assertTrue(title.startswith('002 — '))
             self.assertIn('Status: Included', body)
             self.assertEqual(len(state['trades']), 1)
+            self.assertIn('Trades: 1', notion.summary)
+            self.assertIn('$+20.00', notion.summary)
             notion.fields['Outcome'] = ''
             sync_journals(notion, 'source', 'destination')
             self.assertEqual(state['trades'], [])
@@ -112,6 +117,33 @@ class RegressionTests(unittest.TestCase):
             with patch('app.threading.Thread') as thread:
                 self.assertEqual(client.post('/sync', headers=headers).status_code, 302)
                 thread.return_value.start.assert_called_once()
+
+    def test_summary_periods_and_idempotent_write(self):
+        from datetime import date
+        from unittest.mock import Mock
+        from app import Notion, performance_periods, summary_text
+        trades = [
+            {'date': '2026-12-31', 'r': 2, 'pnl': 20},
+            {'date': '2027-01-03', 'r': -1, 'pnl': -5},
+            {'date': '2027-01-04', 'r': 0, 'pnl': 0},
+        ]
+        sunday = date(2027, 1, 3)
+        # Dashboard periods receive only trades already journaled as of the snapshot.
+        all_time, week, month = performance_periods(trades[:2], sunday)
+        self.assertEqual((all_time['count'], week['count'], month['count']), (2, 2, 1))
+        self.assertEqual((week['total'], month['pnl'], week['drawdown']), (1, -5, 1))
+        body = summary_text(trades[:2], [], sunday)
+        self.assertIn('2026-W53', body)
+        notion = object.__new__(Notion)
+        notion.call = Mock()
+        notion.write_summary('destination', [], body)
+        self.assertEqual(notion.call.call_args.args, ('POST', 'pages'))
+        notion.call.reset_mock()
+        notion.write_summary('destination', [('page', 'block', body)], body)
+        notion.call.assert_not_called()
+        notion.write_summary('destination', [('page', 'block', body)], body + '\nUpdated')
+        self.assertEqual(notion.call.call_args.args, ('PATCH', 'blocks/block'))
+
 
 if __name__ == "__main__":
     unittest.main()

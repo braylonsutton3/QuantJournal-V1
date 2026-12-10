@@ -16,6 +16,8 @@ from functools import wraps
 
 app=Flask(__name__)
 FIELDS=['Trade date','Entry time (ET)','Session','Direction','Entry price','Original stop-loss price','Original take-profit price','Executed exit price','Initial risk in points','Initial risk in dollars','Original target R','Realized R (+/-)','Realized dollar amount (+/-)','Outcome']
+SUMMARY_TITLE = 'QuantJournal Performance [QJ:SUMMARY]'
+SUMMARY_MARKER = 'QuantJournal aggregate performance'
 ET=ZoneInfo('America/New_York')
 lock=threading.Lock(); state={'trades':[], 'skipped':[], 'last':None,'error':None,'running':False}
 
@@ -108,6 +110,24 @@ class Notion:
                 'children': [{'type': 'paragraph', 'paragraph': paragraph}],
             })
 
+    def write_summary(self, parent, summary_pages, body):
+        paragraph = {'rich_text': self.rich_text(body)}
+        if not summary_pages:
+            self.call('POST', 'pages', json={
+                'parent': {'page_id': parent},
+                'properties': {'title': {'type': 'title', 'title': self.rich_text(SUMMARY_TITLE)}},
+                'children': [{'type': 'paragraph', 'paragraph': paragraph}],
+            })
+            return
+        for index, (page_id, block_id, previous) in enumerate(summary_pages):
+            if index == 0:
+                content = body
+            else:
+                content = (f'{SUMMARY_MARKER}\nSuperseded by '
+                           f'https://www.notion.so/{summary_pages[0][0].replace("-", "")}')
+            if previous != content:
+                self.write_report_block(page_id, block_id, {'rich_text': self.rich_text(content)})
+
     def exclude_report(self, source, existing, reason):
         pid, block, old = existing
         body = f'Source ID: {source}\nStatus: Excluded — {reason}'
@@ -187,7 +207,19 @@ def sync_journals(n, source, dest):
     existing = {}
     max_seq = 0
     duplicates = []
+    summaries = []
     for pid, title in sorted(n.pages(dest), key=lambda page: page[0]):
+        if title == SUMMARY_TITLE:
+            summary = (pid, None, None)
+            for block in n.blocks(pid):
+                if block['type'] != 'paragraph':
+                    continue
+                body = ''.join(x.get('plain_text', '') for x in block['paragraph']['rich_text'])
+                if body.split('\n', 1)[0] == SUMMARY_MARKER:
+                    summary = (pid, block['id'], body)
+                    break
+            summaries.append(summary)
+            continue
         sequence = re.match(r'(\d+)(?: — |$)', title)
         if sequence:
             max_seq = max(max_seq, int(sequence[1]))
@@ -223,8 +255,9 @@ def sync_journals(n, source, dest):
         if not old:
             max_seq += 1
         trade['report_url'] = n.report(dest, trade, old, max_seq)
-    state.update(trades=trades, skipped=skipped,
-                 last=datetime.now(ET).isoformat(timespec='seconds'), error=None)
+    now = datetime.now(ET)
+    n.write_summary(dest, summaries, summary_text(trades, skipped, now.date()))
+    state.update(trades=trades, skipped=skipped, last=now.isoformat(timespec='seconds'), error=None)
 
 
 def metrics(ts):
@@ -232,6 +265,32 @@ def metrics(ts):
     for r in rs:
         curve.append(curve[-1]+r); peak=max(peak,curve[-1]); dd=max(dd,peak-curve[-1])
     return dict(count=len(rs),wins=wins,losses=losses,be=len(rs)-wins-losses,winrate=100*wins/len(rs) if rs else 0,total=sum(rs),pnl=sum(t['pnl'] for t in ts),expectancy=sum(rs)/len(rs) if rs else 0,pf=f'{gross/neg:.2f}' if neg else ('∞' if gross else '—'),drawdown=dd,curve=curve)
+
+def performance_periods(trades, today):
+    week = [trade for trade in trades
+            if date.fromisoformat(trade['date']).isocalendar()[:2] == today.isocalendar()[:2]]
+    month = [trade for trade in trades if trade['date'][:7] == today.isoformat()[:7]]
+    return metrics(trades), metrics(week), metrics(month)
+
+
+def summary_text(trades, skipped, today):
+    iso_year, iso_week, _ = today.isocalendar()
+    labels = ('All time', f'ISO week {iso_year}-W{iso_week:02d} (ET)',
+              f'Calendar month {today:%Y-%m} (ET)')
+    lines = [SUMMARY_MARKER, 'MES · normalized one-contract gross results',
+             f'Excluded or incomplete entries: {len(skipped)}']
+    for label, result in zip(labels, performance_periods(trades, today)):
+        lines.extend([
+            '',
+            label,
+            f'Trades: {result["count"]} · Wins: {result["wins"]} · Losses: {result["losses"]} · Breakevens: {result["be"]}',
+            f'Win rate: {result["winrate"]:.2f}%',
+            f'Cumulative R: {result["total"]:+.2f}R · Gross P&L: ${result["pnl"]:+.2f}',
+            f'Expectancy: {result["expectancy"]:+.2f}R · Profit factor (R): {result["pf"]}',
+            f'Maximum drawdown: {result["drawdown"]:.2f}R',
+        ])
+    return '\n'.join(lines)
+
 
 def auth(fn):
     @wraps(fn)
@@ -249,8 +308,15 @@ def health(): return 'ok'
 @app.get('/')
 @auth
 def home():
-    ts=state['trades']; now=datetime.now(ET).date(); week=[t for t in ts if date.fromisoformat(t['date']).isocalendar()[:2]==now.isocalendar()[:2]]; month=[t for t in ts if t['date'][:7]==str(now)[:7]]
-    page=max(1,request.args.get('page',1,type=int)); rev=list(reversed(ts)); return render_template('index.html',state=state,all=metrics(ts),week=metrics(week),month=metrics(month),trades=rev[(page-1)*20:page*20],page=page,pages=max(1,math.ceil(len(ts)/20)))
+    snapshot = state.copy()
+    trades = snapshot['trades']
+    all_time, week, month = performance_periods(trades, datetime.now(ET).date())
+    page = max(1, request.args.get('page', 1, type=int))
+    directory = list(reversed(trades))
+    return render_template('index.html', state=snapshot, all=all_time, week=week, month=month,
+                           trades=directory[(page-1)*20:page*20], page=page,
+                           pages=max(1, math.ceil(len(trades)/20)))
+
 @app.get('/trade/<id>')
 @auth
 def detail(id):

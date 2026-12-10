@@ -1,15 +1,15 @@
 # QuantJournal V1
 
-QuantJournal reads completed MES trades from the Futures Trades Notion page, independently calculates one-contract gross results, and publishes a private dashboard and numbered reports in the Quantitative Research Journal.
+QuantJournal reads completed MES trades from the Futures Trades Notion page, independently calculates one-contract gross results, and publishes a private dashboard, numbered reports, and an aggregate performance page in the Quantitative Statistics Journal.
 
 ## One-time connection
 
 1. Connect the private GitHub repository to a Render Python web service. Use the commands in `render.yaml`. The free service is suitable for testing and pauses polling when Render puts it to sleep.
 2. In [Notion integrations](https://www.notion.so/my-integrations), create an internal integration with read, insert, and update content capabilities. In the menu of each Notion journal page, add the integration under **Connections**.
-3. In the service's **Environment** tab, set `NOTION_API_KEY` to the integration secret. Set `TRADING_JOURNAL_ID` to the Futures Trades page ID and `STATISTICS_JOURNAL_ID` to the separate Quantitative Research Journal page ID. Set `APP_PASSWORD` to a long, unique password. Keep the secret and password out of GitHub and chat.
+3. In the service's **Environment** tab, set `NOTION_API_KEY` to the integration secret. Set `TRADING_JOURNAL_ID` to the Futures Trades page ID and `STATISTICS_JOURNAL_ID` to the separate Quantitative Statistics Journal page ID. Set `APP_PASSWORD` to a long, unique password. Keep the secret and password out of GitHub and chat.
 4. Open the Render HTTPS URL. Sign in as `quantjournal` with `APP_PASSWORD`. Wait for **Last successful sync** to show a timestamp, then open a trade and compare its R, dollar result, and numbered Notion report to the source. Use **Sync Notion** and refresh to check a manual run. The public health endpoint checks the web process only.
 
-New Dot entries use the same connection automatically. The source journal is read-only. The app writes only identified QuantJournal reports under the destination and reserves sequence numbers already in use, including existing manually created numbered pages.
+New Dot entries use the same connection automatically. The source journal is read-only. The app writes only identified QuantJournal reports under the destination including a performance page refreshed on sync with all-time, weekly, and monthly metrics. It reserves sequence numbers already in use, including existing manually created numbered pages.
 
 ## Trade format
 
