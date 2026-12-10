@@ -1,0 +1,274 @@
+import fcntl
+import math
+import os
+import re
+import secrets
+import tempfile
+import threading
+import time
+from uuid import UUID
+from datetime import datetime, date
+from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo
+import requests
+from flask import Flask, request, render_template, abort, redirect, url_for
+from functools import wraps
+
+app=Flask(__name__)
+FIELDS=['Trade date','Entry time (ET)','Session','Direction','Entry price','Original stop-loss price','Original take-profit price','Executed exit price','Initial risk in points','Initial risk in dollars','Original target R','Realized R (+/-)','Realized dollar amount (+/-)','Outcome']
+ET=ZoneInfo('America/New_York')
+lock=threading.Lock(); state={'trades':[], 'skipped':[], 'last':None,'error':None,'running':False}
+
+def number(value):
+    value = value.strip().replace('−', '-').replace('–', '-').replace(r'\$', '$')
+    match = re.fullmatch(
+        r'([+-]?)(\$?)(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?([Rr]?)', value
+    )
+    if not match or (match[2] and match[5]):
+        raise ValueError('Invalid numeric format')
+    return Decimal(match[1] + match[3].replace(',', '') + (match[4] or ''))
+
+
+def validate(fields):
+    missing=[f for f in FIELDS if not fields.get(f,'').strip()]
+    if missing: raise ValueError('Missing: '+', '.join(missing))
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', fields[FIELDS[0]]):
+        raise ValueError('Trade date must use YYYY-MM-DD')
+    if not re.fullmatch(r'\d{2}:\d{2}', fields[FIELDS[1]]):
+        raise ValueError('Entry time must use HH:MM')
+    d=date.fromisoformat(fields[FIELDS[0]]); t=datetime.strptime(fields[FIELDS[1]],'%H:%M').time()
+    direction=fields['Direction'].lower(); sign={'long':1,'short':-1}.get(direction)
+    if sign is None: raise ValueError('Invalid direction')
+    e,s,p,x,r,rd,tr,rr,pnl=map(lambda f:number(fields[f]),FIELDS[4:13])
+    if any(v<=0 or v%Decimal('.25') for v in (e,s,p,x)): raise ValueError('Invalid MES tick price')
+    risk=(e-s)*sign; target=(p-e)*sign; gain=(x-e)*sign
+    if risk<=0 or target<=0: raise ValueError('Stop or target on wrong side')
+    realized=gain/risk; planned=target/risk; dollars=gain*5
+    if r!=risk or rd!=risk*5 or pnl!=dollars or abs(tr-planned)>Decimal('.011') or abs(rr-realized)>Decimal('.011'): raise ValueError('Arithmetic discrepancy')
+    outcome='Win' if gain>0 else 'Loss' if gain<0 else 'Breakeven'
+    if fields['Outcome'].lower()!=outcome.lower(): raise ValueError('Outcome discrepancy')
+    return dict(date=str(d),time=t.strftime('%H:%M'),session=fields['Session'],direction=direction.title(),entry=float(e),stop=float(s),target=float(p),exit=float(x),risk=float(risk),risk_usd=float(risk*5),target_r=float(planned),r=float(realized),pnl=float(dollars),outcome=outcome)
+
+class Notion:
+    def __init__(self):
+        self.session=requests.Session(); self.session.headers.update({'Authorization':'Bearer '+os.environ['NOTION_API_KEY'],'Notion-Version':'2022-06-28','Content-Type':'application/json'})
+    def call(self,method,path,**kwargs):
+        for i in range(6):
+            time.sleep(.36)
+            r=self.session.request(method,'https://api.notion.com/v1/'+path,timeout=30,**kwargs)
+            if r.status_code==429: time.sleep(float(r.headers.get('Retry-After','2'))); continue
+            if not r.ok: raise RuntimeError(f'Notion {r.status_code}: {r.json().get("message","request failed")}')
+            return r.json()
+        raise RuntimeError('Notion rate limit')
+    def blocks(self,id):
+        cursor=None
+        while True:
+            data=self.call('GET',f'blocks/{id}/children',params={'page_size':100,**({'start_cursor':cursor} if cursor else {})})
+            yield from data['results']; cursor=data.get('next_cursor')
+            if not data.get('has_more'): break
+    def pages(self,id):
+        for b in self.blocks(id):
+            if b['type']=='child_page': yield b['id'],b['child_page']['title']
+    def lines(self,id):
+        for b in self.blocks(id):
+            typ=b['type']; data=b[typ]
+            if 'rich_text' in data:
+                yield from ''.join(x.get('plain_text', '') for x in data['rich_text']).splitlines()
+            if b.get('has_children') and typ not in ('child_page','child_database'): yield from self.lines(b['id'])
+    @staticmethod
+    def rich_text(value):
+        return [{'type': 'text', 'text': {'content': value[i:i+1800]}}
+                for i in range(0, len(value), 1800)]
+
+    def report(self, parent, trade, existing, seq):
+        title = f'{seq:03d} — {trade["title"][:1800]} [QJ:{trade["id"]}]'
+        lines = [f'Source ID: {trade["id"]}', f'Source: {trade["url"]}', 'Status: Included']
+        lines += [f'{k}: {v}' for k, v in trade.items()
+                  if k not in ('id', 'title', 'url', 'report_url')]
+        body = '\n'.join(lines)
+        paragraph = {'rich_text': self.rich_text(body)}
+        if existing:
+            pid, block, old = existing
+            if old != body:
+                self.write_report_block(pid, block, paragraph)
+        else:
+            result = self.call('POST', 'pages', json={
+                'parent': {'page_id': parent},
+                'properties': {'title': {'type': 'title', 'title': self.rich_text(title)}},
+                'children': [{'type': 'paragraph', 'paragraph': paragraph}],
+            })
+            pid = result['id']
+        return 'https://www.notion.so/' + pid.replace('-', '')
+
+    def write_report_block(self, page, block, paragraph):
+        if block:
+            self.call('PATCH', 'blocks/' + block, json={'paragraph': paragraph})
+        else:
+            self.call('PATCH', f'blocks/{page}/children', json={
+                'children': [{'type': 'paragraph', 'paragraph': paragraph}],
+            })
+
+    def exclude_report(self, source, existing, reason):
+        pid, block, old = existing
+        body = f'Source ID: {source}\nStatus: Excluded — {reason}'
+        if old != body:
+            self.write_report_block(pid, block, {'rich_text': self.rich_text(body)})
+
+
+
+def parse(lines):
+    fields = {}
+    active = False
+    for raw in lines:
+        for line in raw.splitlines():
+            line = line.strip()
+            if line == 'QuantJournal Statistical Data':
+                if active:
+                    raise ValueError('Duplicate statistical section')
+                active = True
+                continue
+            if active:
+                field, separator, value = line.partition(':')
+                if separator and field in FIELDS:
+                    if field in fields:
+                        raise ValueError('Duplicate field: ' + field)
+                    fields[field] = value.strip()
+    return fields
+
+
+def sync():
+    if not lock.acquire(False):
+        return
+    state['running'] = True
+    try:
+        source = str(UUID(os.environ['TRADING_JOURNAL_ID']))
+        dest = str(UUID(os.environ['STATISTICS_JOURNAL_ID']))
+        if source == dest:
+            raise ValueError('Source and destination must differ')
+        path = os.path.join(tempfile.gettempdir(), f'quantjournal-{dest}.lock')
+        with open(path, 'a') as sync_lock:
+            try:
+                fcntl.flock(sync_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            sync_journals(Notion(), source, dest)
+    except Exception as exc:
+        app.logger.warning('Notion sync failed: %s', exc)
+        state['error'] = str(exc)
+    finally:
+        state['running'] = False
+        lock.release()
+
+
+def sync_journals(n, source, dest):
+    trades = []
+    skipped = []
+    seen = set()
+    excluded = {}
+    for pid, title in n.pages(source):
+        if pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            if re.search(r'\b(missed|observation)\b', title, re.I):
+                raise ValueError('Non-executed observation')
+            fields = parse(n.lines(pid))
+            if not fields:
+                raise ValueError('No statistical section')
+            trade = validate(fields)
+            trade.update(id=pid, title=title, url='https://www.notion.so/' + pid.replace('-', ''))
+            trades.append(trade)
+        except (ValueError, InvalidOperation) as exc:
+            reason = str(exc)
+            skipped.append({'title': title, 'reason': reason})
+            excluded[pid] = reason
+
+    trades.sort(key=lambda trade: (trade['date'], trade['time'], trade['id']))
+    existing = {}
+    max_seq = 0
+    duplicates = []
+    for pid, title in sorted(n.pages(dest), key=lambda page: page[0]):
+        sequence = re.match(r'(\d+)(?: — |$)', title)
+        if sequence:
+            max_seq = max(max_seq, int(sequence[1]))
+        title_marker = re.search(r' \[QJ:([0-9a-f-]{36})\]$', title)
+        source_id = title_marker[1] if title_marker else None
+        report = (pid, None, None)
+        for block in n.blocks(pid):
+            if block['type'] != 'paragraph':
+                continue
+            body = ''.join(x.get('plain_text', '') for x in block['paragraph']['rich_text'])
+            marker = re.match(r'Source ID: ([0-9a-f-]{36})(?:\n|$)', body)
+            if marker and (source_id is None or marker[1] == source_id):
+                source_id = marker[1]
+                report = (pid, block['id'], body)
+                break
+            if source_id and body.startswith(('Source ID:', 'Status:')):
+                report = (pid, block['id'], body)
+        if source_id:
+            if source_id in existing:
+                duplicates.append((source_id, report))
+            else:
+                existing[source_id] = report
+
+    for source_id, report in duplicates:
+        n.exclude_report(source_id, report, 'Duplicate of another QuantJournal report')
+    for source_id, report in existing.items():
+        if source_id not in seen:
+            n.exclude_report(source_id, report, 'Source page no longer listed')
+        elif source_id in excluded:
+            n.exclude_report(source_id, report, excluded[source_id])
+    for trade in trades:
+        old = existing.get(trade['id'])
+        if not old:
+            max_seq += 1
+        trade['report_url'] = n.report(dest, trade, old, max_seq)
+    state.update(trades=trades, skipped=skipped,
+                 last=datetime.now(ET).isoformat(timespec='seconds'), error=None)
+
+
+def metrics(ts):
+    rs=[t['r'] for t in ts]; wins=sum(r>0 for r in rs); losses=sum(r<0 for r in rs); gross=sum(r for r in rs if r>0); neg=-sum(r for r in rs if r<0); curve=[0]; peak=dd=0
+    for r in rs:
+        curve.append(curve[-1]+r); peak=max(peak,curve[-1]); dd=max(dd,peak-curve[-1])
+    return dict(count=len(rs),wins=wins,losses=losses,be=len(rs)-wins-losses,winrate=100*wins/len(rs) if rs else 0,total=sum(rs),pnl=sum(t['pnl'] for t in ts),expectancy=sum(rs)/len(rs) if rs else 0,pf=f'{gross/neg:.2f}' if neg else ('∞' if gross else '—'),drawdown=dd,curve=curve)
+
+def auth(fn):
+    @wraps(fn)
+    def wrapped(*a,**kw):
+        password=os.environ.get('APP_PASSWORD',''); credentials=request.authorization
+        if not password: return 'Set APP_PASSWORD in Render.',503
+        if (not credentials or credentials.type != 'basic' or
+                not secrets.compare_digest((credentials.username or '').encode(), b'quantjournal') or
+                not secrets.compare_digest((credentials.password or '').encode(), password.encode())): return 'Authentication required',401,{'WWW-Authenticate':'Basic realm="QuantJournal"'}
+        return fn(*a,**kw)
+    return wrapped
+
+@app.get('/health')
+def health(): return 'ok'
+@app.get('/')
+@auth
+def home():
+    ts=state['trades']; now=datetime.now(ET).date(); week=[t for t in ts if date.fromisoformat(t['date']).isocalendar()[:2]==now.isocalendar()[:2]]; month=[t for t in ts if t['date'][:7]==str(now)[:7]]
+    page=max(1,request.args.get('page',1,type=int)); rev=list(reversed(ts)); return render_template('index.html',state=state,all=metrics(ts),week=metrics(week),month=metrics(month),trades=rev[(page-1)*20:page*20],page=page,pages=max(1,math.ceil(len(ts)/20)))
+@app.get('/trade/<id>')
+@auth
+def detail(id):
+    t=next((t for t in state['trades'] if t['id']==id),None)
+    if not t: abort(404)
+    return render_template('trade.html',t=t)
+@app.post('/sync')
+@auth
+def manual():
+    if request.headers.get('Sec-Fetch-Site') not in (None,'same-origin','none'): abort(403)
+    threading.Thread(target=sync,daemon=True).start(); return redirect(url_for('home'))
+def loop():
+    try:
+        interval = max(60, int(os.environ.get('SYNC_SECONDS', '300')))
+    except ValueError:
+        app.logger.warning('Invalid SYNC_SECONDS. Using 300 seconds.')
+        interval = 300
+    while True:
+        sync()
+        time.sleep(interval)
+if os.environ.get('ENABLE_SYNC','1')=='1' and all(os.environ.get(k) for k in ('NOTION_API_KEY','TRADING_JOURNAL_ID','STATISTICS_JOURNAL_ID')): threading.Thread(target=loop,daemon=True).start()
