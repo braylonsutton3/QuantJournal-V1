@@ -1,4 +1,5 @@
 import fcntl
+import logging
 import math
 import os
 import re
@@ -15,6 +16,7 @@ from flask import Flask, request, render_template, abort, redirect, url_for
 from functools import wraps
 
 app=Flask(__name__)
+app.logger.setLevel(logging.INFO)
 FIELDS=['Trade date','Entry time (ET)','Session','Direction','Entry price','Original stop-loss price','Original take-profit price','Executed exit price','Initial risk in points','Initial risk in dollars','Original target R','Realized R (+/-)','Realized dollar amount (+/-)','Outcome']
 SUMMARY_TITLE = 'QuantJournal Performance [QJ:SUMMARY]'
 SUMMARY_MARKER = 'QuantJournal aggregate performance'
@@ -258,6 +260,7 @@ def sync_journals(n, source, dest):
     now = datetime.now(ET)
     n.write_summary(dest, summaries, summary_text(trades, skipped, now.date()))
     state.update(trades=trades, skipped=skipped, last=now.isoformat(timespec='seconds'), error=None)
+    app.logger.info('Notion sync complete: %d included, %d excluded', len(trades), len(skipped))
 
 
 def metrics(ts):
