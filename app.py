@@ -344,4 +344,7 @@ def loop():
     while True:
         sync()
         time.sleep(interval)
-if os.environ.get('ENABLE_SYNC','1')=='1' and all(os.environ.get(k) for k in ('NOTION_API_KEY','TRADING_JOURNAL_ID','STATISTICS_JOURNAL_ID')): threading.Thread(target=loop, name='notion-poller', daemon=True).start()
+def start_poller():
+    required = ('NOTION_API_KEY', 'TRADING_JOURNAL_ID', 'STATISTICS_JOURNAL_ID')
+    if os.environ.get('ENABLE_SYNC', '1') == '1' and all(os.environ.get(k) for k in required):
+        threading.Thread(target=loop, name='notion-poller', daemon=True).start()

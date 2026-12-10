@@ -145,5 +145,21 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(notion.call.call_args.args, ('PATCH', 'blocks/block'))
 
 
+    def test_gunicorn_starts_poller_only_after_worker_initialization(self):
+        import runpy
+        from unittest.mock import patch
+
+        configuration = runpy.run_path('gunicorn.conf.py')
+        with patch.dict(os.environ, {
+            'ENABLE_SYNC': '1',
+            'NOTION_API_KEY': 'test',
+            'TRADING_JOURNAL_ID': 'source',
+            'STATISTICS_JOURNAL_ID': 'destination',
+        }), patch('app.threading.Thread') as thread:
+            thread.assert_not_called()
+            configuration['post_worker_init'](None)
+            thread.return_value.start.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
